@@ -1,1155 +1,855 @@
 #include "stm32f401xx_USART_driver.h"
 #include "stm32f401xx.h"
 #include "stm32f401xx_RCC_driver.h"
+#include "stm32f401xx_SYSTIME_driver.h"
+#include "stm32f401xx_USART_regs.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #define POLLING_TIMEOUT 100000
 
-/********************************************************************************
- *
- * TODO: Future plans for this driver:
- * 1. Implement synchronous communication
- * 2. Implement DMA USART in future
- *
- *******************************************************************************/
+/**
+ * @file stm32f401xx_USART_driver.c
+ * @brief Implementation of the USART driver. The public API is documented in
+ *        stm32f401xx_USART_driver.h.
+ */
 
-/********************************************************************************
- *
- * INFO: Driver map
- * @PERIPHERAL_CLOCK_SETUP
- * @INIT_DE-INIT
- * @RING_BUFFER_LOGIC
- * @DATA_SEND_RECEIVE_RING_BUFFER_IMPLEMENTATION
- * @DATA_SEND_RECEIVE_POLLING_INTERRUPT
- * @PERIPHERAL_CONTROL_API
- * @IRQ_CONFIGURATION_AND_ISR_HANDLING
- * @UTILS
- * @APPLICATION_CALLBACK
- *
- *******************************************************************************/
+/* ---- Private data ---------------------------------------------------- */
 
-// NOTE: @PERIPHERAL_CLOCK_SETUP
+#define USART_PORT_COUNT 3U
 
-/********************************************************************************
- * @fn				- USART_peri_clk_control
- *
- * @brief			- Enables or disables peripheral clock for USART
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[EN_or_DI]		- ENABLE or DISABLE macros
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_peri_clk_control(USART_TypeDef* p_USART_x,
-                                      uint8_t EN_or_DI)
+/* Port order matches the lookup table below. Bit positions are identical in
+ * APBxENR and APBxRSTR (RM0368): USART1 = APB2[4], USART2 = APB1[17],
+ * USART6 = APB2[5]. */
+typedef struct
 {
-	VALIDATE_EN_DI(EN_or_DI, USART_ERROR_INVALID_STATE);
+	USART_TypeDef* port;
+	uint8_t rcc_bit;
+	bool is_apb2;
+} usart_hw_t;
 
-	USART_status_t status = USART_ERROR_INVALID_PORT;
+static const usart_hw_t usart_hw[USART_PORT_COUNT] = {
+    {USART1, 4U, true},
+    {USART2, 17U, false},
+    {USART6, 5U, true},
+};
 
-	if (p_USART_x == USART1) {
-		if (EN_or_DI == ENABLE) {
-			USART1_PCLK_EN();
-		}
-		else
-			USART1_PCLK_DI();
-		status = USART_OK;
-	}
-	else if (p_USART_x == USART2) {
-		if (EN_or_DI == ENABLE) {
-			USART2_PCLK_EN();
-		}
-		else
-			USART2_PCLK_DI();
-		status = USART_OK;
-	}
-	else if (p_USART_x == USART6) {
-		if (EN_or_DI == ENABLE) {
-			USART6_PCLK_EN();
-		}
-		else
-			USART6_PCLK_DI();
-		status = USART_OK;
-	}
+/* ---- Private: port lookup -------------------------------------------- */
 
-	return status;
+/** Index of @p port in usart_hw[], or -1 if it is not a valid USART. */
+static int32_t usart_port_index(const USART_TypeDef* port)
+{
+	for (size_t i = 0U; i < USART_PORT_COUNT; i++) {
+		if (usart_hw[i].port == port) {
+			return (int32_t)i;
+		}
+	}
+	return -1;
 }
 
-// NOTE: @INIT_DE-INIT
+/* ---- Private: validation --------------------------------------------- */
 
-/********************************************************************************
- * - USART_int ( STATIC ) HELPER FUNCTIONS PROTOTYPES
- *******************************************************************************/
-
-static inline void USART_set_mode(volatile uint8_t mode,
-                                  volatile uint32_t* cr1);
-static inline void USART_set_stop_bits(volatile uint8_t stop_bits,
-                                       volatile uint32_t* cr2);
-static inline void USART_set_word_len(volatile uint8_t word_len,
-                                      volatile uint32_t* cr1);
-static inline void USART_set_parity_control(volatile uint8_t parity_control,
-                                            volatile uint32_t* cr1);
-static inline void USART_set_hw_flow_control(volatile uint8_t hw_flow_control,
-                                             volatile uint32_t* cr3);
-static inline void USART_enable_error_interrupts(volatile uint32_t* cr1,
-                                                 volatile uint32_t* cr3);
-static inline void USART_initialize_buffers(USART_Handle_t* p_USART_handle);
-static inline USART_status_t USART_set_baud_rate(USART_TypeDef* p_USART_x,
-                                                 volatile uint32_t baud_rate);
-
-/********************************************************************************
- * @fn				- USART_init
- *
- * @brief			- Initializes a USART peripheral
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_init(USART_Handle_t* p_USART_handle)
+static inline bool usart_in_range(uint32_t value, uint32_t max)
 {
-	VALIDATE_PTR(p_USART_handle, USART_ERROR_NULL_PTR);
+	return value <= max;
+}
 
-	USART_TypeDef* port = p_USART_handle->p_USARTx;
-	VALIDATE_USART_PORT(port);
-
-	volatile uint32_t* cr1 = &p_USART_handle->p_USARTx->CR1;
-	volatile uint32_t* cr2 = &p_USART_handle->p_USARTx->CR2;
-	volatile uint32_t* cr3 = &p_USART_handle->p_USARTx->CR3;
-
-	// Clock
-	USART_peri_clk_control(port, ENABLE);
-
-	// Check if USART is disabled before configuring
-	CLEAR_BIT(*cr1, USART_CR1_UE);
-
-	// Mode
-	uint8_t mode = p_USART_handle->USART_Pin_Config.USART_mode;
-	VALIDATE_USART_MODE(mode);
-	USART_set_mode(mode, cr1);
-
-	// Baud rate
-	USART_status_t status =
-	    USART_set_baud_rate(p_USART_handle->p_USARTx,
-	                        p_USART_handle->USART_Pin_Config.USART_baud);
-	if (status != USART_OK)
-		return status;
-
-	// Number of stop bits
-	uint8_t stop_bits = p_USART_handle->USART_Pin_Config.USART_n_stop_bits;
-	VALIDATE_USART_STOP_BITS(stop_bits);
-	USART_set_stop_bits(stop_bits, cr2);
-
-	// Word length
-	uint8_t word_len = p_USART_handle->USART_Pin_Config.USART_word_len;
-	VALIDATE_USART_WORD_LEN(word_len);
-	USART_set_word_len(word_len, cr1);
-
-	// Parity control
-	uint8_t parity_control =
-	    p_USART_handle->USART_Pin_Config.USART_parity_control;
-	VALIDATE_USART_PARITY(parity_control);
-	USART_set_parity_control(parity_control, cr1);
-
-	// Hardware flow control
-	uint8_t hw_flow_control =
-	    p_USART_handle->USART_Pin_Config.USART_hw_flow_control;
-	VALIDATE_USART_HW_FLOW(hw_flow_control);
-	USART_set_hw_flow_control(hw_flow_control, cr3);
-
-	// Initializes buffers
-	USART_initialize_buffers(p_USART_handle);
-
-	USART_enable_error_interrupts(cr1, cr3);
+/** Check every enum field of @p cfg. Touches no register. */
+static USART_status_t usart_validate_config(const USART_config_t* cfg)
+{
+	if (!usart_in_range((uint32_t)cfg->mode, USART_MODE_TXRX)) {
+		return USART_ERR_INVALID_MODE;
+	}
+	if (!usart_in_range((uint32_t)cfg->stop_bits, USART_STOPBITS_1_5)) {
+		return USART_ERR_INVALID_STOP_BITS;
+	}
+	if (!usart_in_range((uint32_t)cfg->word_len, USART_WORDLEN_9BITS)) {
+		return USART_ERR_INVALID_WORD_LENGTH;
+	}
+	if (!usart_in_range((uint32_t)cfg->parity, USART_PARITY_ODD)) {
+		return USART_ERR_INVALID_PARITY;
+	}
+	if (!usart_in_range((uint32_t)cfg->flow_ctrl, USART_FLOW_CTS_RTS)) {
+		return USART_ERR_INVALID_FLOW_CTRL;
+	}
+	if (!usart_in_range((uint32_t)cfg->oversampling,
+	                    USART_OVERSAMPLING_8)) {
+		return USART_ERR_INVALID_OVERSAMPLING;
+	}
 	return USART_OK;
 }
 
-/********************************************************************************
- * - USART_int HELPER FUNCTIONS
- *******************************************************************************/
-
-static inline void USART_set_mode(volatile uint8_t mode, volatile uint32_t* cr1)
+/**
+ * Compute USART_BRR from @p pclk_hz, @p baud_hz, and @p over (RM0368 §19.3.4).
+ * Uses 64-bit rounded division so fractional overflow automatically carries
+ * into DIV_Mantissa and 84 MHz APB2 clocks never overflow uint32_t.
+ */
+static USART_status_t usart_calc_brr(uint32_t pclk_hz, uint32_t baud_hz,
+                                     USART_oversampling_t over,
+                                     uint32_t* brr_out)
 {
-	CLEAR_BIT(*cr1, USART_CR1_RE);
-	CLEAR_BIT(*cr1, USART_CR1_TE);
-	if (mode == USART_MODE_ONLY_RX) {
-		SET_BIT(*cr1, USART_CR1_RE);
+	if (pclk_hz == 0U || baud_hz == 0U) {
+		return USART_ERR_INVALID_BAUD_RATE;
 	}
-	else if (mode == USART_MODE_ONLY_TX) {
-		SET_BIT(*cr1, USART_CR1_TE);
+
+	/* OVER8=0: div = round(16 * USARTDIV) = round(pclk / baud)
+	 * OVER8=1: div = round( 8 * USARTDIV) = round(pclk / baud) */
+	const uint64_t div = ((uint64_t)pclk_hz + (baud_hz / 2U)) / baud_hz;
+
+	uint32_t mantissa;
+	uint32_t frac;
+
+	if (over == USART_OVERSAMPLING_8) {
+		mantissa = (uint32_t)(div >> 3);
+		frac =
+		    (uint32_t)(div &
+		               USART_BRR_DIV_FRAC_OVER8_MSK); /* bit 3 stays 0 */
 	}
-	else if (mode == USART_MODE_TXRX) {
-		SET_BIT(*cr1, USART_CR1_RE);
-		SET_BIT(*cr1, USART_CR1_TE);
+	else {
+		mantissa = (uint32_t)(div >> 4);
+		frac = (uint32_t)(div & USART_BRR_DIV_FRAC_OVER16_MSK);
+	}
+
+	if (mantissa < 1U || mantissa > USART_BRR_DIV_MANT_MAX) {
+		return USART_ERR_INVALID_BAUD_RATE;
+	}
+
+	*brr_out = (mantissa << USART_BRR_DIV_MANT_POS) | frac;
+	return USART_OK;
+}
+
+/* ---- Private: register builders -------------------------------------- */
+
+static uint32_t usart_build_cr1(const USART_config_t* cfg)
+{
+	uint32_t cr1 = 0U;
+
+	if (cfg->mode == USART_MODE_TX || cfg->mode == USART_MODE_TXRX) {
+		SET_BIT(cr1, USART_CR1_TE_POS);
+	}
+	if (cfg->mode == USART_MODE_RX || cfg->mode == USART_MODE_TXRX) {
+		SET_BIT(cr1, USART_CR1_RE_POS);
+	}
+	if (cfg->word_len == USART_WORDLEN_9BITS) {
+		SET_BIT(cr1, USART_CR1_M_POS);
+	}
+	if (cfg->parity != USART_PARITY_NONE) {
+		SET_BIT(cr1, USART_CR1_PCE_POS);
+		if (cfg->parity == USART_PARITY_ODD) {
+			SET_BIT(cr1, USART_CR1_PS_POS);
+		}
+	}
+	if (cfg->oversampling == USART_OVERSAMPLING_8) {
+		SET_BIT(cr1, USART_CR1_OVER8_POS);
+	}
+	/* UE and all interrupt-enable bits remain 0. */
+	return cr1;
+}
+
+static uint32_t usart_build_cr2(const USART_config_t* cfg)
+{
+	/* Enum values match CR2.STOP[1:0] hardware encoding (verified by _Static_assert). */
+	return ((uint32_t)cfg->stop_bits) << USART_CR2_STOP_POS;
+}
+
+static uint32_t usart_build_cr3(const USART_config_t* cfg)
+{
+	uint32_t cr3 = 0U;
+
+	if (cfg->flow_ctrl == USART_FLOW_CTS ||
+	    cfg->flow_ctrl == USART_FLOW_CTS_RTS) {
+		SET_BIT(cr3, USART_CR3_CTSE_POS);
+	}
+	if (cfg->flow_ctrl == USART_FLOW_RTS ||
+	    cfg->flow_ctrl == USART_FLOW_CTS_RTS) {
+		SET_BIT(cr3, USART_CR3_RTSE_POS);
+	}
+	return cr3;
+}
+
+/* ---- Private: ring buffer -------------------------------------------- */
+
+static inline bool usart_ring_args_valid(const uint8_t* buf, uint16_t size)
+{
+	return (buf == NULL && size == 0U) || (buf != NULL && size >= 2U);
+}
+
+static inline uint16_t usart_ring_next(uint16_t idx, uint16_t size)
+{
+	return (uint16_t)((idx + 1U) % size);
+}
+
+/* ---- Private: transfer helpers --------------------------------------- */
+
+/** True when each frame occupies 2 bytes (9 data bits, no parity). */
+static inline bool usart_is_9bit_raw(const USART_config_t* cfg)
+{
+	return cfg->word_len == USART_WORDLEN_9BITS &&
+	       cfg->parity == USART_PARITY_NONE;
+}
+
+/** Load a little-endian 16-bit word from a byte buffer without aliasing UB. */
+static inline uint16_t usart_load_u16_le(const uint8_t* p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8U));
+}
+
+/** Store a little-endian 16-bit word into a byte buffer without aliasing UB. */
+static inline void usart_store_u16_le(uint8_t* p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)(v >> 8U);
+}
+
+/** Busy-wait until SR bit @p flag_pos sets, or @p timeout_ms elapses. */
+static bool usart_wait_flag(const USART_TypeDef* port, uint32_t flag_pos,
+                            uint32_t start_ms, uint32_t timeout_ms)
+{
+	while (!IS_BIT_SET(port->SR, flag_pos)) {
+		if (SYSTIME_elapsed(start_ms, timeout_ms)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* ---- Private: ISR helpers -------------------------------------------- */
+
+/** Invoke the registered callback if present. */
+static inline void usart_notify(USART_handle_t* h, USART_event_t ev)
+{
+	const USART_callback_t cb = h->cb;
+	void* const ctx = h->ctx;
+	if (cb != NULL) {
+		cb(h, ev, ctx);
 	}
 }
 
-static inline void USART_set_stop_bits(volatile uint8_t stop_bits,
-                                       volatile uint32_t* cr2)
+/** Clear a single rc_w0 flag in USART_SR without disturbing other rc_w0 bits. */
+static inline void usart_clear_sr_rc_w0(USART_TypeDef* port, uint32_t flag_msk)
 {
-	CLEAR_BIT(*cr2, USART_CR2_STOP_1);
-	CLEAR_BIT(*cr2, USART_CR2_STOP_2);
-	if (stop_bits == USART_STOPBITS_0_5) {
-		SET_BIT(*cr2, USART_CR2_STOP_1);
+	port->SR = USART_SR_RC_W0_MSK & ~flag_msk;
+}
+
+/** Dispatch latched RX error flags captured in @p sr. */
+static void usart_report_rx_errors(USART_handle_t* h, uint32_t sr)
+{
+	if ((sr & USART_SR_PE_MSK) != 0U) {
+		usart_notify(h, USART_EVENT_ERR_PE);
 	}
-	else if (stop_bits == USART_STOPBITS_1) {
-		// Already cleared bits for USART_STOPBITS_1
+	if ((sr & USART_SR_FE_MSK) != 0U) {
+		usart_notify(h, USART_EVENT_ERR_FE);
 	}
-	else if (stop_bits == USART_STOPBITS_1_5) {
-		SET_BIT(*cr2, USART_CR2_STOP_1);
-		SET_BIT(*cr2, USART_CR2_STOP_2);
+	if ((sr & USART_SR_NF_MSK) != 0U) {
+		usart_notify(h, USART_EVENT_ERR_NF);
 	}
-	else if (stop_bits == USART_STOPBITS_2) {
-		SET_BIT(*cr2, USART_CR2_STOP_2);
+	if ((sr & USART_SR_ORE_MSK) != 0U) {
+		usart_notify(h, USART_EVENT_ERR_ORE);
 	}
 }
 
-static inline void USART_set_word_len(volatile uint8_t word_len,
-                                      volatile uint32_t* cr1)
+static void usart_isr_rxne(USART_handle_t* h, uint32_t sr)
 {
-	CLEAR_BIT(*cr1, USART_CR1_M);
-	if (word_len == USART_WORDLEN_8BITS) {
-		// Already cleared bits for USART_CR1_M
+	/* Reading DR clears RXNE and completes the SR-then-DR clear sequence
+	 * for PE, FE, NF, and ORE (RM0368 §19.6.1). */
+	const uint32_t dr = h->port->DR;
+
+	usart_report_rx_errors(h, sr);
+
+	const bool mask_7bit = (h->cfg.word_len == USART_WORDLEN_8BITS &&
+	                        h->cfg.parity != USART_PARITY_NONE);
+
+	if (h->rx_mode == USART_XFER_RING) {
+		USART_ring_t* const rb = &h->rx_ring;
+		if (rb->buf != NULL && rb->size >= 2U) {
+			const uint8_t byte =
+			    mask_7bit ? (uint8_t)(dr & USART_DR_DATA_7BIT_MSK)
+			              : (uint8_t)(dr & USART_DR_DATA_8BIT_MSK);
+			const uint16_t next =
+			    usart_ring_next(rb->head, rb->size);
+			if (next != rb->tail) {
+				rb->buf[rb->head] = byte;
+				rb->head = next;
+			}
+		}
 	}
-	else if (word_len == USART_WORDLEN_9BITS) {
-		SET_BIT(*cr1, USART_CR1_M);
+	else if (h->rx_mode == USART_XFER_ONESHOT) {
+		if (h->rx_buf != NULL && h->rx_len > 0U) {
+			if (usart_is_9bit_raw(&h->cfg)) {
+				const uint16_t word =
+				    (uint16_t)(dr & USART_DR_DATA_9BIT_MSK);
+				usart_store_u16_le(h->rx_buf, word);
+				h->rx_buf += 2U;
+				h->rx_len =
+				    (h->rx_len >= 2U) ? (h->rx_len - 2U) : 0U;
+			}
+			else {
+				*h->rx_buf++ =
+				    mask_7bit
+				        ? (uint8_t)(dr & USART_DR_DATA_7BIT_MSK)
+				        : (uint8_t)(dr &
+				                    USART_DR_DATA_8BIT_MSK);
+				h->rx_len--;
+			}
+
+			if (h->rx_len == 0U) {
+				CLEAR_BIT(h->port->CR1, USART_CR1_RXNEIE_POS);
+				h->rx_buf = NULL;
+				h->rx_mode = USART_XFER_IDLE;
+				usart_notify(h, USART_EVENT_RX_CMPLT);
+			}
+		}
+	}
+	else {
+		CLEAR_BIT(h->port->CR1, USART_CR1_RXNEIE_POS);
 	}
 }
 
-static inline void USART_set_parity_control(volatile uint8_t parity_control,
-                                            volatile uint32_t* cr1)
+static void usart_isr_txe(USART_handle_t* h)
 {
-	CLEAR_BIT(*cr1, USART_CR1_PCE);
-	if (parity_control == USART_PARITY_DISABLE) {
-		// Already cleared bits for USART_CR1_PCE
+	if (h->tx_mode == USART_XFER_RING) {
+		USART_ring_t* const tb = &h->tx_ring;
+		if (tb->buf == NULL || tb->tail == tb->head) {
+			CLEAR_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
+			h->tx_mode = USART_XFER_IDLE;
+		}
+		else {
+			h->port->DR = (uint32_t)tb->buf[tb->tail];
+			tb->tail = usart_ring_next(tb->tail, tb->size);
+		}
 	}
-	else if (parity_control == USART_PARITY_EN_EVEN) {
-		SET_BIT(*cr1, USART_CR1_PCE);
-		CLEAR_BIT(*cr1, USART_CR1_PS);
+	else if (h->tx_mode == USART_XFER_ONESHOT) {
+		if (h->tx_buf != NULL && h->tx_len > 0U) {
+			if (usart_is_9bit_raw(&h->cfg)) {
+				const uint16_t word =
+				    usart_load_u16_le(h->tx_buf);
+				h->port->DR =
+				    (uint32_t)(word & USART_DR_DATA_9BIT_MSK);
+				h->tx_buf += 2U;
+				h->tx_len =
+				    (h->tx_len >= 2U) ? (h->tx_len - 2U) : 0U;
+			}
+			else {
+				h->port->DR = (uint32_t)(*h->tx_buf++);
+				h->tx_len--;
+			}
+
+			if (h->tx_len == 0U) {
+				CLEAR_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
+				SET_BIT(h->port->CR1, USART_CR1_TCIE_POS);
+			}
+		}
+		else {
+			CLEAR_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
+			h->tx_mode = USART_XFER_IDLE;
+		}
 	}
-	else if (parity_control == USART_PARITY_EN_ODD) {
-		SET_BIT(*cr1, USART_CR1_PCE);
-		SET_BIT(*cr1, USART_CR1_PS);
+	else {
+		CLEAR_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
 	}
 }
 
-static inline void USART_set_hw_flow_control(volatile uint8_t hw_flow_control,
-                                             volatile uint32_t* cr3)
+static void usart_isr_tc(USART_handle_t* h)
 {
-	CLEAR_BIT(*cr3, USART_CR3_RTSE);
-	CLEAR_BIT(*cr3, USART_CR3_CTSE);
-	if (hw_flow_control == USART_HW_FLOW_CTRL_NONE) {
-		// Already cleared bits for USART_CR3_RTSE / CTSE
-	}
-	else if (hw_flow_control == USART_HW_FLOW_CTRL_CTS) {
-		SET_BIT(*cr3, USART_CR3_CTSE);
-	}
-	else if (hw_flow_control == USART_HW_FLOW_CTRL_RTS) {
-		SET_BIT(*cr3, USART_CR3_RTSE);
-	}
-	else if (hw_flow_control == USART_HW_FLOW_CTRL_CTS_RTS) {
-		SET_BIT(*cr3, USART_CR3_RTSE);
-		SET_BIT(*cr3, USART_CR3_CTSE);
+	usart_clear_sr_rc_w0(h->port, USART_SR_TC_MSK);
+	CLEAR_BIT(h->port->CR1, USART_CR1_TCIE_POS);
+
+	if (h->tx_mode == USART_XFER_ONESHOT && h->tx_len == 0U) {
+		h->tx_buf = NULL;
+		h->tx_mode = USART_XFER_IDLE;
+		usart_notify(h, USART_EVENT_TX_CMPLT);
 	}
 }
 
-static inline void USART_enable_error_interrupts(volatile uint32_t* cr1,
-                                                 volatile uint32_t* cr3)
+/* ---- Clock and initialisation ---------------------------------------- */
+
+/* Reading APBxENR back after enabling gives the clock time to start
+ * (STM32F401 errata: delay after an RCC peripheral clock enabling). */
+USART_status_t USART_peri_clk_control(USART_TypeDef* port, bool enable)
 {
-	SET_BIT(*cr1, USART_CR1_RXNEIE);
-	SET_BIT(*cr3, USART_CR3_EIE);
-}
-
-static inline void USART_initialize_buffers(USART_Handle_t* p_USART_handle)
-{
-	p_USART_handle->tx_buffer.head = p_USART_handle->tx_buffer.tail = 0;
-	p_USART_handle->rx_buffer.head = p_USART_handle->rx_buffer.tail = 0;
-}
-
-/********************************************************************************
- * @fn				- USART_de_init
- *
- * @brief			- Resets a USART peripheral
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_de_init(USART_TypeDef* p_USART_x)
-{
-	USART_status_t status = USART_ERROR_INVALID_PORT;
-
-	if (p_USART_x == USART1) {
-		USART1_PER_RESET();
-		USART1_CLK_DISABLE();
-		status = USART_OK;
-	}
-	else if (p_USART_x == USART2) {
-		USART2_PER_RESET();
-		USART2_CLK_DISABLE();
-		status = USART_OK;
-	}
-	else if (p_USART_x == USART6) {
-		USART6_PER_RESET();
-		USART6_CLK_DISABLE();
-		status = USART_OK;
+	const int32_t idx = usart_port_index(port);
+	if (idx < 0) {
+		return USART_ERR_INVALID_PORT;
 	}
 
-	return status;
+	volatile uint32_t* const enr =
+	    usart_hw[idx].is_apb2 ? &RCC->APB2ENR : &RCC->APB1ENR;
+
+	if (enable) {
+		SET_BIT(*enr, usart_hw[idx].rcc_bit);
+		(void)*enr; /* read-back: clock start-up delay */
+	}
+	else {
+		CLEAR_BIT(*enr, usart_hw[idx].rcc_bit);
+	}
+	return USART_OK;
 }
 
-// NOTE: @RING_BUFFER_LOGIC
-
-/********************************************************************************
- * @fn				- buffer_next
- *
- * @brief			- Returns pointer to the next head / tail
- * position
- *
- * @param[current]		- Base pointer
- * @param[size]		- Buffer max size
- *
- * @return			- Pointer to next head / tail position
- *
- * @Note			- None
- *******************************************************************************/
-
-static inline uint16_t buffer_next(uint16_t current, uint16_t size)
+USART_status_t USART_init(USART_handle_t* h)
 {
-	return (uint16_t)((current + 1U) % size);
+	if (h == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	const int32_t idx = usart_port_index(h->port);
+	if (idx < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+
+	USART_status_t status = usart_validate_config(&h->cfg);
+	if (status != USART_OK) {
+		return status;
+	}
+
+	const uint32_t pclk_hz =
+	    usart_hw[idx].is_apb2 ? RCC_get_pclk2_hz() : RCC_get_pclk1_hz();
+	uint32_t brr = 0U;
+	status =
+	    usart_calc_brr(pclk_hz, h->cfg.baud_hz, h->cfg.oversampling, &brr);
+	if (status != USART_OK) {
+		return status;
+	}
+
+	/* All checks passed; safe to touch hardware. */
+	(void)USART_peri_clk_control(h->port, true);
+
+	/* Disable USART and mask all interrupts before reconfiguring. */
+	h->port->CR1 = 0U;
+	h->port->CR2 = usart_build_cr2(&h->cfg);
+	h->port->CR3 = usart_build_cr3(&h->cfg);
+	h->port->BRR = brr;
+	h->port->CR1 = usart_build_cr1(&h->cfg);
+
+	/* Reset runtime state so an unzeroed handle starts clean. */
+	h->tx_ring = (USART_ring_t){0};
+	h->rx_ring = (USART_ring_t){0};
+	h->tx_buf = NULL;
+	h->rx_buf = NULL;
+	h->tx_len = 0U;
+	h->rx_len = 0U;
+	h->tx_mode = USART_XFER_IDLE;
+	h->rx_mode = USART_XFER_IDLE;
+	h->cb = NULL;
+	h->ctx = NULL;
+
+	return USART_OK;
 }
 
-// NOTE: @DATA_SEND_RECEIVE_RING_BUFFER_IMPLEMENTATION
+/* ---- De-initialisation ----------------------------------------------- */
 
-/********************************************************************************
- * @fn				- USART_write_byte
- *
- * @brief			- Writes to TX ring buffer
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- * @param[*data]		- Data stream to write to buffer
- * @param[len]			- Number of bytes to write
- *
- * @return			- Number of bytes written
- *
- * @Note			- TX ring buffer is used when TXEIE interrupt is
- * fired, data gets pulled from oldest to newest
- *******************************************************************************/
-
-uint32_t USART_write_byte(USART_Handle_t* p_USART_handle, const uint8_t* data,
-                          uint32_t len)
+USART_status_t USART_deinit(USART_TypeDef* port)
 {
-	USART_tx_ring_t* tb = &p_USART_handle->tx_buffer;
-	uint32_t written = 0;
+	const int32_t idx = usart_port_index(port);
+	if (idx < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+
+	volatile uint32_t* const rstr =
+	    usart_hw[idx].is_apb2 ? &RCC->APB2RSTR : &RCC->APB1RSTR;
+	volatile uint32_t* const enr =
+	    usart_hw[idx].is_apb2 ? &RCC->APB2ENR : &RCC->APB1ENR;
+
+	SET_BIT(*rstr, usart_hw[idx].rcc_bit);
+	CLEAR_BIT(*rstr, usart_hw[idx].rcc_bit);
+	CLEAR_BIT(*enr, usart_hw[idx].rcc_bit);
+
+	return USART_OK;
+}
+
+USART_status_t USART_peri_control(USART_TypeDef* port, bool enable)
+{
+	if (usart_port_index(port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+
+	if (enable) {
+		SET_BIT(port->CR1, USART_CR1_UE_POS);
+	}
+	else {
+		CLEAR_BIT(port->CR1, USART_CR1_UE_POS);
+	}
+
+	return USART_OK;
+}
+
+/* ---- Ring-buffer I/O ------------------------------------------------- */
+
+USART_status_t USART_ring_attach(USART_handle_t* h, uint8_t* tx_buf,
+                                 uint16_t tx_size, uint8_t* rx_buf,
+                                 uint16_t rx_size)
+{
+	if (h == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+	if (!usart_ring_args_valid(tx_buf, tx_size) ||
+	    !usart_ring_args_valid(rx_buf, rx_size)) {
+		return USART_ERR_INVALID_BUFFER;
+	}
+	if (h->tx_mode == USART_XFER_ONESHOT ||
+	    h->rx_mode == USART_XFER_ONESHOT) {
+		return USART_ERR_BUSY;
+	}
+
+	/* Mask TXEIE and RXNEIE while swapping ring pointers so the ISR
+	 * cannot observe half-updated state. */
+	CLEAR_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
+	CLEAR_BIT(h->port->CR1, USART_CR1_RXNEIE_POS);
+
+	h->tx_ring.buf = tx_buf;
+	h->tx_ring.size = tx_size;
+	h->tx_ring.head = 0U;
+	h->tx_ring.tail = 0U;
+	h->tx_mode = USART_XFER_IDLE;
+
+	h->rx_ring.buf = rx_buf;
+	h->rx_ring.size = rx_size;
+	h->rx_ring.head = 0U;
+	h->rx_ring.tail = 0U;
+
+	if (rx_buf != NULL && IS_BIT_SET(h->port->CR1, USART_CR1_RE_POS)) {
+		h->rx_mode = USART_XFER_RING;
+		SET_BIT(h->port->CR1, USART_CR1_RXNEIE_POS);
+	}
+	else {
+		h->rx_mode = USART_XFER_IDLE;
+	}
+
+	return USART_OK;
+}
+
+uint32_t USART_write(USART_handle_t* h, const uint8_t* data, uint32_t len)
+{
+	if (h == NULL || data == NULL || len == 0U) {
+		return 0U;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return 0U;
+	}
+	if (h->tx_ring.buf == NULL || h->tx_ring.size < 2U) {
+		return 0U;
+	}
+	if (h->tx_mode == USART_XFER_ONESHOT ||
+	    !IS_BIT_SET(h->port->CR1, USART_CR1_TE_POS)) {
+		return 0U;
+	}
+
+	USART_ring_t* const tb = &h->tx_ring;
+	uint32_t written = 0U;
 
 	while (written < len) {
-		uint16_t next = buffer_next(tb->head, USART_TX_BUFFER_SIZE);
-		// Buffer full
-		if (next == tb->tail)
-			break;
-		tb->buffer[tb->head] = data[written++];
+		const uint16_t next = usart_ring_next(tb->head, tb->size);
+		if (next == tb->tail) {
+			break; /* ring full */
+		}
+		tb->buf[tb->head] = data[written++];
 		tb->head = next;
 	}
 
-	if (written > 0)
-		SET_BIT(p_USART_handle->p_USARTx->CR1, USART_CR1_TXEIE);
+	if (written > 0U) {
+		h->tx_mode = USART_XFER_RING;
+		SET_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
+	}
 
 	return written;
 }
 
-/********************************************************************************
- * @fn				- USART_read_byte
- *
- * @brief			- Reads from RX ring buffer
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- * @param[*out]			- Output stream to write to from ring buffer
- *
- * @return			- 0 if empty, 1 if not
- *
- * @Note			- RX ring buffer is used when RXNEIE interrupt
- * is fired
- *******************************************************************************/
-
-uint32_t USART_read_byte(USART_Handle_t* p_USART_handle, uint8_t* out)
+uint32_t USART_read(USART_handle_t* h, uint8_t* out, uint32_t len)
 {
-	USART_rx_ring_t* rb = &p_USART_handle->rx_buffer;
-	// Is empty
-	if (rb->head == rb->tail)
-		return 0;
-	*out = rb->buffer[rb->tail];
-	rb->tail = buffer_next(rb->tail, USART_RX_BUFFER_SIZE);
-	return 1;
+	if (h == NULL || out == NULL || len == 0U) {
+		return 0U;
+	}
+	if (h->rx_ring.buf == NULL || h->rx_ring.size < 2U) {
+		return 0U;
+	}
+	if (h->rx_mode == USART_XFER_ONESHOT) {
+		return 0U;
+	}
+
+	USART_ring_t* const rb = &h->rx_ring;
+	uint32_t count = 0U;
+
+	while (count < len && rb->tail != rb->head) {
+		out[count++] = rb->buf[rb->tail];
+		rb->tail = usart_ring_next(rb->tail, rb->size);
+	}
+
+	return count;
 }
 
-// NOTE: @DATA_SEND_RECEIVE_POLLING_INTERRUPT
-
-/********************************************************************************
- * @fn				- USART_write_data_pl
- *
- * @brief			- Write data over USART using a polling method
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[*p_tx_buffer]		- Transmission buffer ( pointer )
- * @param[len]			- Number of bytes to send
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_write_data_pl(USART_Handle_t* p_USART_handle,
-                                   const uint8_t* p_tx_buffer, uint32_t len)
+bool USART_read_byte(USART_handle_t* h, uint8_t* out)
 {
-	uint16_t* pdata;
+	return USART_read(h, out, 1U) == 1U;
+}
 
-	VALIDATE_PTR(p_USART_handle, USART_ERROR_NULL_PTR);
-	VALIDATE_PTR(p_tx_buffer, USART_ERROR_NULL_PTR);
+/* ---- Polling I/O ----------------------------------------------------- */
 
-	USART_TypeDef* port = p_USART_handle->p_USARTx;
-	VALIDATE_USART_PORT(port);
-
-	if (len == 0)
+USART_status_t USART_write_polling(USART_handle_t* h, const uint8_t* tx_buf,
+                                   uint32_t len, uint32_t timeout_ms)
+{
+	if (h == NULL || tx_buf == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_UE_POS)) {
+		return USART_ERR_NOT_ENABLED;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_TE_POS)) {
+		return USART_ERR_TX_NOT_ENABLED;
+	}
+	if (h->tx_mode != USART_XFER_IDLE) {
+		return USART_ERR_BUSY;
+	}
+	if (len == 0U) {
 		return USART_OK;
+	}
 
-	VALIDATE_USART_ENABLED(port);
-	VALIDATE_USART_TX_ENABLED(port);
+	const bool raw_9bit = usart_is_9bit_raw(&h->cfg);
+	if (raw_9bit && (len & 1U) != 0U) {
+		return USART_ERR_INVALID_BUFFER;
+	}
 
-	uint32_t word_len = p_USART_handle->USART_Pin_Config.USART_word_len;
-	uint32_t parity_control =
-	    p_USART_handle->USART_Pin_Config.USART_parity_control;
-	volatile uint32_t* dr = &p_USART_handle->p_USARTx->DR;
+	const uint32_t start_ms = SYSTIME_ms();
+	uint32_t remaining = len;
 
-	for (uint32_t i = 0; i < len; i++) {
-
-		uint32_t timeout = POLLING_TIMEOUT;
-
-		while (!USART_get_flag_status(p_USART_handle->p_USARTx,
-		                              USART_FLAG_TXE)) {
-			if (--timeout == 0U)
-				return USART_ERROR_TIMEOUT;
+	while (remaining > 0U) {
+		if (!usart_wait_flag(h->port, USART_SR_TXE_POS, start_ms,
+		                     timeout_ms)) {
+			return USART_ERR_TIMEOUT;
 		}
 
-		if (word_len == USART_WORDLEN_9BITS) {
-			// if 9BIT, load the DR with 2bytes masking the bits
-			// other than first 9 bits
-			pdata = (uint16_t*)p_tx_buffer;
-			*dr = (*pdata & (uint16_t)0x01FF);
-
-			if (parity_control == USART_PARITY_DISABLE)
-				p_tx_buffer += 2;
-			else
-				p_tx_buffer++;
+		if (raw_9bit) {
+			const uint16_t word = usart_load_u16_le(tx_buf);
+			h->port->DR = (uint32_t)(word & USART_DR_DATA_9BIT_MSK);
+			tx_buf += 2U;
+			remaining -= 2U;
 		}
 		else {
-			// This is 8bit data transfer
-			SET_BYTE(*dr, 0, *p_tx_buffer);
-
-			// Implement the code to increment the buffer address
-			p_tx_buffer++;
+			h->port->DR = (uint32_t)(*tx_buf);
+			tx_buf++;
+			remaining--;
 		}
 	}
 
-	uint32_t timeout = POLLING_TIMEOUT;
-	while (
-	    !USART_get_flag_status(p_USART_handle->p_USARTx, USART_FLAG_TC)) {
-		if (--timeout == 0)
-			return USART_ERROR_TIMEOUT;
+	/* Wait for the last frame to finish shifting out (RM0368 §19.3.2). */
+	if (!usart_wait_flag(h->port, USART_SR_TC_POS, start_ms, timeout_ms)) {
+		return USART_ERR_TIMEOUT;
 	}
 
 	return USART_OK;
 }
 
-/********************************************************************************
- * @fn				- USART_read_data_pl
- *
- * @brief			- Reads data over USART using a polling method
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[*p_rx_buffer]		- Receive buffer ( pointer )
- * @param[len]			- Number of bytes to receive
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- Only waits for RXNE and does not check
- * FE/NF/ORE status bits. Frames received with errors will be silently discarded
- * by hardware. Error detection is implemented in the interrupt based function
- * USART_irq_handling(), prefer to use USART_receive_data_it
- *******************************************************************************/
-
-USART_status_t USART_read_data_pl(USART_Handle_t* p_USART_handle,
-                                  uint8_t* p_rx_buffer, uint32_t len)
+USART_status_t USART_read_polling(USART_handle_t* h, uint8_t* rx_buf,
+                                  uint32_t len, uint32_t timeout_ms)
 {
-	VALIDATE_PTR(p_USART_handle, USART_ERROR_NULL_PTR);
-	VALIDATE_PTR(p_rx_buffer, USART_ERROR_NULL_PTR);
-
-	USART_TypeDef* port = p_USART_handle->p_USARTx;
-	VALIDATE_USART_PORT(port);
-
-	if (len == 0)
+	if (h == NULL || rx_buf == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_UE_POS)) {
+		return USART_ERR_NOT_ENABLED;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_RE_POS)) {
+		return USART_ERR_RX_NOT_ENABLED;
+	}
+	if (h->rx_mode != USART_XFER_IDLE) {
+		return USART_ERR_BUSY;
+	}
+	if (len == 0U) {
 		return USART_OK;
+	}
 
-	VALIDATE_USART_ENABLED(port);
-	VALIDATE_USART_RX_ENABLED(port);
+	const bool raw_9bit = usart_is_9bit_raw(&h->cfg);
+	if (raw_9bit && (len & 1U) != 0U) {
+		return USART_ERR_INVALID_BUFFER;
+	}
 
-	uint32_t word_len = p_USART_handle->USART_Pin_Config.USART_word_len;
-	uint32_t parity_control =
-	    p_USART_handle->USART_Pin_Config.USART_parity_control;
-	volatile uint32_t* dr = &p_USART_handle->p_USARTx->DR;
+	const bool mask_7bit = (h->cfg.word_len == USART_WORDLEN_8BITS &&
+	                        h->cfg.parity != USART_PARITY_NONE);
+	const uint32_t start_ms = SYSTIME_ms();
+	uint32_t remaining = len;
 
-	for (uint32_t i = 0; i < len; i++) {
-		uint32_t timeout = POLLING_TIMEOUT;
-
-		// WARNING: Error handling done in interrupt
-		while (!(USART_get_flag_status(p_USART_handle->p_USARTx,
-		                               USART_FLAG_RXNE))) {
-			if (--timeout == 0U)
-				return USART_ERROR_TIMEOUT;
+	while (remaining > 0U) {
+		if (!usart_wait_flag(h->port, USART_SR_RXNE_POS, start_ms,
+		                     timeout_ms)) {
+			return USART_ERR_TIMEOUT;
 		}
 
-		if (word_len == USART_WORDLEN_9BITS) {
-			if (parity_control == USART_PARITY_DISABLE) {
-				*((uint16_t*)p_rx_buffer) =
-				    (*dr & (uint16_t)0x01FF);
+		const uint32_t dr = h->port->DR;
 
-				p_rx_buffer += 2;
-			}
-			else {
-				*p_rx_buffer = (*dr & (uint8_t)0xFF);
-				p_rx_buffer++;
-			}
+		if (raw_9bit) {
+			const uint16_t word =
+			    (uint16_t)(dr & USART_DR_DATA_9BIT_MSK);
+			usart_store_u16_le(rx_buf, word);
+			rx_buf += 2U;
+			remaining -= 2U;
+		}
+		else if (mask_7bit) {
+			*rx_buf++ = (uint8_t)(dr & USART_DR_DATA_7BIT_MSK);
+			remaining--;
 		}
 		else {
-
-			if (parity_control == USART_PARITY_DISABLE) {
-				*p_rx_buffer = (*dr & (uint8_t)0xFF);
-			}
-
-			else {
-				*p_rx_buffer = (*dr & (uint8_t)0x7F);
-			}
-			p_rx_buffer++;
+			*rx_buf++ = (uint8_t)(dr & USART_DR_DATA_8BIT_MSK);
+			remaining--;
 		}
 	}
 
 	return USART_OK;
 }
 
-/********************************************************************************
- * @fn				- USART_write_data_it
- *
- * @brief			- Writes data over USART via interrupts
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- * @param[*p_tx_buffer]		- Transmission buffer ( pointer )
- * @param[len]			- Number of bytes to send
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
+/* ---- One-shot interrupt I/O ------------------------------------------ */
 
-USART_status_t USART_write_data_it(USART_Handle_t* p_USART_handle,
-                                   uint8_t* p_tx_buffer, uint32_t len)
+USART_status_t USART_write_it(USART_handle_t* h, const uint8_t* tx_buf,
+                              uint32_t len)
 {
-	VALIDATE_PTR(p_USART_handle, USART_ERROR_NULL_PTR);
-	VALIDATE_PTR(p_tx_buffer, USART_ERROR_NULL_PTR);
-
-	VALIDATE_USART_PORT(p_USART_handle->p_USARTx);
-	VALIDATE_USART_ENABLED(p_USART_handle->p_USARTx);
-	VALIDATE_USART_TX_ENABLED(p_USART_handle->p_USARTx);
-
-	if (len == 0U)
+	if (h == NULL || tx_buf == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_UE_POS)) {
+		return USART_ERR_NOT_ENABLED;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_TE_POS)) {
+		return USART_ERR_TX_NOT_ENABLED;
+	}
+	if (h->tx_mode != USART_XFER_IDLE) {
+		return USART_ERR_BUSY;
+	}
+	if (len == 0U) {
 		return USART_OK;
-
-	uint8_t tx_state = p_USART_handle->tx_busy_state;
-
-	if (tx_state != USART_BUSY_IN_TX) {
-		p_USART_handle->tx_len = len;
-		p_USART_handle->p_tx_buffer = p_tx_buffer;
-		p_USART_handle->tx_busy_state = USART_BUSY_IN_TX;
-
-		// Enabling interrupt for TXE
-		SET_BIT(p_USART_handle->p_USARTx->CR1, USART_CR1_TXEIE);
-
-		// Enabling interrupt for TC
-		SET_BIT(p_USART_handle->p_USARTx->CR1, USART_CR1_TCIE);
 	}
-	else
-		return USART_BUSY;
+	if (usart_is_9bit_raw(&h->cfg) && (len & 1U) != 0U) {
+		return USART_ERR_INVALID_BUFFER;
+	}
+
+	h->tx_buf = tx_buf;
+	h->tx_len = len;
+	h->tx_mode = USART_XFER_ONESHOT;
+
+	/* Arm TXEIE only; TCIE is armed by the TXE ISR after the last frame is
+	 * written to DR so a pre-existing TC=1 does not trigger a spurious ISR. */
+	SET_BIT(h->port->CR1, USART_CR1_TXEIE_POS);
 
 	return USART_OK;
 }
 
-/********************************************************************************
- * @fn				- USART_read_data_it
- *
- * @brief			- Reads data over USART via interrupts
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- * @param[*p_rx_buffer]		- Receive buffer ( pointer )
- * @param[len]			- Number of bytes to receive
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_read_data_it(USART_Handle_t* p_USART_handle,
-                                  uint8_t* p_rx_buffer, uint32_t len)
+USART_status_t USART_read_it(USART_handle_t* h, uint8_t* rx_buf, uint32_t len)
 {
-	VALIDATE_PTR(p_USART_handle, USART_ERROR_NULL_PTR);
-	VALIDATE_PTR(p_rx_buffer, USART_ERROR_NULL_PTR);
-
-	VALIDATE_USART_PORT(p_USART_handle->p_USARTx);
-	VALIDATE_USART_ENABLED(p_USART_handle->p_USARTx);
-	VALIDATE_USART_RX_ENABLED(p_USART_handle->p_USARTx);
-
-	if (len == 0U)
+	if (h == NULL || rx_buf == NULL) {
+		return USART_ERR_NULL_PTR;
+	}
+	if (usart_port_index(h->port) < 0) {
+		return USART_ERR_INVALID_PORT;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_UE_POS)) {
+		return USART_ERR_NOT_ENABLED;
+	}
+	if (!IS_BIT_SET(h->port->CR1, USART_CR1_RE_POS)) {
+		return USART_ERR_RX_NOT_ENABLED;
+	}
+	if (h->rx_mode != USART_XFER_IDLE) {
+		return USART_ERR_BUSY;
+	}
+	if (len == 0U) {
 		return USART_OK;
-
-	uint8_t rx_state = p_USART_handle->rx_busy_state;
-
-	if (rx_state != USART_BUSY_IN_RX) {
-		p_USART_handle->rx_len = len;
-		p_USART_handle->p_rx_buffer = p_rx_buffer;
-		p_USART_handle->rx_busy_state = USART_BUSY_IN_RX;
-
-		/* Enabling RXNE interrupt */
-		SET_BIT(p_USART_handle->p_USARTx->CR1, USART_CR1_RXNEIE);
-		SET_BIT(p_USART_handle->p_USARTx->CR3, USART_CR3_EIE);
 	}
+	if (usart_is_9bit_raw(&h->cfg) && (len & 1U) != 0U) {
+		return USART_ERR_INVALID_BUFFER;
+	}
+
+	h->rx_buf = rx_buf;
+	h->rx_len = len;
+	h->rx_mode = USART_XFER_ONESHOT;
+
+	SET_BIT(h->port->CR1, USART_CR1_RXNEIE_POS);
 
 	return USART_OK;
 }
 
-// NOTE: @PERIPHERAL_CONTROL_API
+/* ---- Status, callbacks and IRQ handling ------------------------------ */
 
-/********************************************************************************
- * @fn				- USART_peri_control
- *
- * @brief			- Sets USART peripheral control
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[EN_or_DI]		- ENABLE or DISABLE macros
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_peri_control(USART_TypeDef* p_USART_x, uint8_t EN_or_DI)
+bool USART_get_flag(const USART_TypeDef* port, USART_flag_t flag)
 {
-	VALIDATE_EN_DI(EN_or_DI, USART_ERROR_INVALID_STATE);
-
-	VALIDATE_USART_PORT(p_USART_x);
-
-	if (EN_or_DI == ENABLE) {
-		SET_BIT(p_USART_x->CR1, USART_CR1_UE);
+	if (usart_port_index(port) < 0) {
+		return false;
 	}
-	else {
-		CLEAR_BIT(p_USART_x->CR1, USART_CR1_UE);
+	if (!usart_in_range((uint32_t)flag, USART_FLAG_CTS)) {
+		return false;
+	}
+	return IS_BIT_SET(port->SR, (uint32_t)flag) != 0U;
+}
+
+USART_status_t USART_set_callback(USART_handle_t* h, USART_callback_t cb,
+                                  void* ctx)
+{
+	if (h == NULL) {
+		return USART_ERR_NULL_PTR;
 	}
 
+	/* Clear cb before swapping ctx so an ISR never pairs old cb with new ctx. */
+	h->cb = NULL;
+	h->ctx = ctx;
+	h->cb = cb;
 	return USART_OK;
 }
 
-/********************************************************************************
- * @fn				- USART_get_flag_status
- *
- * @brief			- Returns flag status of a USART flag
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[status_flag_name]	- Flag name
- *
- * @return			- 1 if flag set, 0 if not set
- *
- * @Note			- None
- *******************************************************************************/
-
-uint8_t USART_get_flag_status(USART_TypeDef* p_USART_x,
-                              uint8_t status_flag_name)
+void USART_irq_handler(USART_handle_t* h)
 {
-	return IS_BIT_SET(p_USART_x->SR, status_flag_name);
-}
-
-/********************************************************************************
- * @fn				- USART_clear_flag
- *
- * @brief			- Clears flag status of a USART flag
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[status_flag_name]	- Flag name
- *
- * @return			- None
- *
- * @Note			- None
- *******************************************************************************/
-
-void USART_clear_flag(USART_TypeDef* p_USART_x, uint16_t status_flag_name)
-{
-	CLEAR_BIT(p_USART_x->SR, status_flag_name);
-}
-
-/********************************************************************************
- * @fn				- USART_clear_error_flags
- *
- * @brief			- Clears error flags
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- *
- * @return			- None
- *
- * @Note			- None
- *******************************************************************************/
-
-static void USART_clear_error_flags(USART_TypeDef* p_USART_x)
-{
-	volatile uint32_t tmp;
-	tmp = p_USART_x->SR;
-	tmp = p_USART_x->DR;
-	(void)tmp;
-}
-
-// NOTE: @IRQ_CONFIGURATION_AND_ISR_HANDLING
-
-/********************************************************************************
- * @fn				- USART_irq_interrupt_config
- *
- * @brief			- Configures USART IRQ interrupt
- *
- * @param[irq_n]		- IRQ number
- * @param[EN_or_DI]		- ENABLE or DISABLE macros
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
-
-USART_status_t USART_irq_interrupt_config(uint8_t irq_n, uint8_t EN_or_DI)
-{
-	VALIDATE_EN_DI(EN_or_DI, USART_ERROR_INVALID_STATE);
-
-	VALIDATE_IRQ_NUMBER(irq_n, USART_ERROR_INVALID_IRQ);
-
-	if (EN_or_DI == ENABLE) {
-		if (irq_n < 32)
-			SET_BIT(NVIC->ISER[0], irq_n);
-		else if (irq_n >= 32 && irq_n < 64)
-			SET_BIT(NVIC->ISER[1], (irq_n % 32));
-		else if (irq_n >= 64 && irq_n < 96)
-			SET_BIT(NVIC->ISER[2], (irq_n % 64));
-	}
-	else {
-		if (irq_n < 32)
-			SET_BIT(NVIC->ICER[0], irq_n);
-		else if (irq_n >= 32 && irq_n < 64)
-			SET_BIT(NVIC->ICER[1], (irq_n % 32));
-		else if (irq_n >= 64 && irq_n < 96)
-			SET_BIT(NVIC->ICER[2], (irq_n % 64));
+	if (h == NULL || usart_port_index(h->port) < 0) {
+		return;
 	}
 
-	return USART_OK;
-}
+	/* Snapshot status and enables once so SR-then-DR clears don't hide
+	 * latched error flags and a newly-armed TCIE isn't served early. */
+	const uint32_t sr = h->port->SR;
+	const uint32_t cr1 = h->port->CR1;
+	const uint32_t cr3 = h->port->CR3;
 
-/********************************************************************************
- * @fn				- USART_irq_priority_config
- *
- * @brief			- Configures USART IRQ priority
- *
- * @param[irq_n]		- IRQ number
- * @param[irq_prio]		- IRQ priority
- *
- * @return			- Success / Failure status of the function
- *
- * @Note			- None
- *******************************************************************************/
+	bool dr_read = false;
 
-USART_status_t USART_irq_priority_config(uint8_t irq_n, uint32_t irq_prio)
-{
-	VALIDATE_IRQ_NUMBER(irq_n, USART_ERROR_INVALID_IRQ);
-
-	uint8_t ipr_x = irq_n / 4;
-	uint8_t ipr_x_section = (irq_n % 4) * 8;
-	uint32_t prio_field = (irq_prio & ((1U << __NVIC_PRIO_BITS) - 1U))
-	                      << (8U - __NVIC_PRIO_BITS);
-	uint32_t ipr = NVIC->IPR[ipr_x];
-	CLEAR_BYTE(ipr, ipr_x_section);
-	ipr |= (prio_field << ipr_x_section);
-	NVIC->IPR[ipr_x] = ipr;
-
-	return USART_OK;
-}
-
-/********************************************************************************
- * - USART_irq_handling ( STATIC ) HELPER FUNCTIONS PROTOTYPES
- *******************************************************************************/
-
-static inline void USART_handle_tc(volatile uint32_t* sr,
-                                   volatile uint32_t* cr1,
-                                   USART_Handle_t* p_USART_handle);
-static inline void USART_handle_txe(volatile uint32_t* sr,
-                                    volatile uint32_t* cr1,
-                                    volatile uint32_t* dr,
-                                    USART_Handle_t* p_USART_handle);
-static inline void USART_handle_rxne(volatile uint32_t* sr,
-                                     volatile uint32_t* cr1,
-                                     volatile uint32_t* dr,
-                                     USART_Handle_t* p_USART_handle);
-static inline void USART_handle_cts(volatile uint32_t* sr,
-                                    volatile uint32_t* cr3,
-                                    USART_Handle_t* p_USART_handle);
-static inline void USART_handle_idle(volatile uint32_t* sr,
-                                     volatile uint32_t* cr1,
-                                     USART_Handle_t* p_USART_handle);
-static inline void USART_handle_ore(volatile uint32_t* sr,
-                                    volatile uint32_t* cr1,
-                                    USART_Handle_t* p_USART_handle);
-static inline void USART_handle_errors(volatile uint32_t* sr,
-                                       volatile uint32_t* cr3,
-                                       USART_Handle_t* p_USART_handle);
-
-/********************************************************************************
- * @fn				- USART_irq_handling
- *
- * @brief			- Handles USART interrupts
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- *
- * @return			- None
- *
- * @Note			- None
- *******************************************************************************/
-
-void USART_irq_handling(USART_Handle_t* p_USART_handle)
-{
-	volatile uint32_t* cr1 = &p_USART_handle->p_USARTx->CR1;
-	volatile uint32_t* cr3 = &p_USART_handle->p_USARTx->CR3;
-	volatile uint32_t* sr = &p_USART_handle->p_USARTx->SR;
-	volatile uint32_t* dr = &p_USART_handle->p_USARTx->DR;
-
-	// TC
-	USART_handle_tc(sr, cr1, p_USART_handle);
-
-	// TXE
-	USART_handle_txe(sr, cr1, dr, p_USART_handle);
-
-	// RXNE
-	USART_handle_rxne(sr, cr1, dr, p_USART_handle);
-
-	// CTS
-	USART_handle_cts(sr, cr3, p_USART_handle);
-
-	// IDLE
-	USART_handle_idle(sr, cr1, p_USART_handle);
-
-	// ORE
-	USART_handle_ore(sr, cr1, p_USART_handle);
-
-	// Errors
-	USART_handle_errors(sr, cr3, p_USART_handle);
-}
-
-/********************************************************************************
- * - USART_irq_handling HELPER FUNCTIONS
- *******************************************************************************/
-
-static inline void USART_handle_tc(volatile uint32_t* sr,
-                                   volatile uint32_t* cr1,
-                                   USART_Handle_t* p_USART_handle)
-{
-	// Check state of TC bit in SR
-	uint32_t tc_state = IS_BIT_SET(*sr, USART_SR_TC);
-	// Check state of TCEIE bit
-	uint32_t tceie_state = IS_BIT_SET(*cr1, USART_CR1_TCIE);
-
-	if (tc_state && tceie_state) {
-		// TC caused interrupt
-
-		// Closing transmission and calling application callback if
-		// tx_len is 0
-		if (p_USART_handle->tx_busy_state == USART_BUSY_IN_TX) {
-			if (!p_USART_handle->tx_len) {
-				CLEAR_BIT(*sr, USART_SR_TC);
-				CLEAR_BIT(*cr1, USART_CR1_TCIE);
-				p_USART_handle->tx_busy_state = USART_READY;
-				p_USART_handle->p_tx_buffer = NULL;
-				p_USART_handle->tx_len = 0;
-				USART_application_event_callback(
-				    p_USART_handle, USART_EVENT_TX_CMPLT);
-			}
+	if (IS_BIT_SET(cr1, USART_CR1_RXNEIE_POS)) {
+		if ((sr & USART_SR_RXNE_MSK) != 0U) {
+			usart_isr_rxne(h, sr);
+			dr_read = true;
+		}
+		else if ((sr & USART_SR_ORE_MSK) != 0U) {
+			/* ORE with RXNE=0 still fires RXNEIE (RM0368 §19.3.3);
+			 * dummy DR read clears ORE and prevents an IRQ storm. */
+			(void)h->port->DR;
+			dr_read = true;
+			usart_notify(h, USART_EVENT_ERR_ORE);
 		}
 	}
-}
 
-static inline void USART_handle_txe(volatile uint32_t* sr,
-                                    volatile uint32_t* cr1,
-                                    volatile uint32_t* dr,
-                                    USART_Handle_t* p_USART_handle)
-{
-	// Check for TXE flag
-	uint32_t txe_state = IS_BIT_SET(*sr, USART_SR_TXE);
-	// Check for TXEIE flag
-	uint32_t txeie_state = IS_BIT_SET(*cr1, USART_CR1_TXEIE);
+	if (IS_BIT_SET(cr1, USART_CR1_TXEIE_POS) &&
+	    (sr & USART_SR_TXE_MSK) != 0U) {
+		usart_isr_txe(h);
+	}
 
-	if (txe_state && txeie_state) {
-		// TXE
-		USART_tx_ring_t* tb = &p_USART_handle->tx_buffer;
+	if (IS_BIT_SET(cr1, USART_CR1_TCIE_POS) &&
+	    (sr & USART_SR_TC_MSK) != 0U) {
+		usart_isr_tc(h);
+	}
 
-		if (tb->head == tb->tail)
-			CLEAR_BIT(*cr1, USART_CR1_TXEIE);
-		else {
-			*dr = tb->buffer[tb->tail];
-			tb->tail = buffer_next(tb->tail, USART_TX_BUFFER_SIZE);
+	if (IS_BIT_SET(cr1, USART_CR1_IDLEIE_POS) &&
+	    (sr & USART_SR_IDLE_MSK) != 0U) {
+		if (!dr_read) {
+			(void)h->port->DR; /* SR-then-DR clears IDLE */
 		}
-	}
-}
-
-static inline void USART_handle_rxne(volatile uint32_t* sr,
-                                     volatile uint32_t* cr1,
-                                     volatile uint32_t* dr,
-                                     USART_Handle_t* p_USART_handle)
-{
-	uint8_t word_len = p_USART_handle->USART_Pin_Config.USART_word_len;
-	uint8_t parity_control =
-	    p_USART_handle->USART_Pin_Config.USART_parity_control;
-
-	// Check for RXNE flag
-	uint32_t rxne_state = IS_BIT_SET(*sr, USART_SR_RXNE);
-	// Check for RXNEIE flag
-	uint32_t rxneie_state = IS_BIT_SET(*cr1, USART_CR1_RXNEIE);
-
-	if (rxne_state && rxneie_state) {
-		// RXNE
-		uint16_t data;
-
-		if (word_len == USART_WORDLEN_9BITS) {
-			data = (uint16_t)(*dr & 0x01FF);
-		}
-		else {
-			if (parity_control == USART_PARITY_DISABLE)
-				data = (uint16_t)(*dr & 0x00FF);
-			else
-				data = (uint16_t)(*dr & 0x007F);
-		}
-
-		USART_rx_ring_t* rb = &p_USART_handle->rx_buffer;
-		uint16_t next = buffer_next(rb->head, USART_RX_BUFFER_SIZE);
-
-		if (next != rb->tail) {
-			rb->buffer[rb->head] = data;
-			rb->head = next;
-		}
-	}
-}
-
-static inline void USART_handle_cts(volatile uint32_t* sr,
-                                    volatile uint32_t* cr3,
-                                    USART_Handle_t* p_USART_handle)
-{
-	// Check for CTS flag
-	uint32_t cts_state = IS_BIT_SET(*sr, USART_SR_CTS);
-	// Check for CTSE flag
-	uint32_t ctse_state = IS_BIT_SET(*cr3, USART_CR3_CTSE);
-	// Check for CTSIE flag
-	uint32_t ctsie_state = IS_BIT_SET(*cr3, USART_CR3_CTSIE);
-
-	if (cts_state && ctse_state && ctsie_state) {
-		// Clearing CTS flag
-		CLEAR_BIT(*sr, USART_SR_CTS);
-		// CTS caused interrupt
-		USART_application_event_callback(p_USART_handle,
-		                                 USART_EVENT_CTS);
-	}
-}
-
-static inline void USART_handle_idle(volatile uint32_t* sr,
-                                     volatile uint32_t* cr1,
-                                     USART_Handle_t* p_USART_handle)
-{
-	// Check for IDLE flag
-	uint32_t idle_state = IS_BIT_SET(*sr, USART_SR_IDLE);
-	// Check for IDLEIE flag
-	uint32_t idleie_state = IS_BIT_SET(*cr1, USART_CR1_IDLEIE);
-
-	if (idle_state && idleie_state) {
-		CLEAR_BIT(*sr, USART_SR_IDLE);
-		// IDLE caused interrupt
-		USART_application_event_callback(p_USART_handle,
-		                                 USART_EVENT_IDLE);
-	}
-}
-
-static inline void USART_handle_ore(volatile uint32_t* sr,
-                                    volatile uint32_t* cr1,
-                                    USART_Handle_t* p_USART_handle)
-{
-	// Check for ORE flag
-	uint32_t ore_state = IS_BIT_SET(*sr, USART_SR_ORE);
-	// Check for RXNEIE flag
-	uint32_t rxneie_state = IS_BIT_SET(*cr1, USART_CR1_RXNEIE);
-
-	if (ore_state && rxneie_state) {
-		// Need not to clear the ORE flag here, instead give an api for
-		// the application to clear the ORE flag .
-		USART_application_event_callback(p_USART_handle, USART_ERR_ORE);
-	}
-}
-
-static inline void USART_handle_errors(volatile uint32_t* sr,
-                                       volatile uint32_t* cr3,
-                                       USART_Handle_t* p_USART_handle)
-{
-	// Check for error flag
-	uint32_t eie_state = IS_BIT_SET(*cr3, USART_CR3_EIE);
-
-	if (eie_state) {
-		uint32_t sr_val = *sr;
-		uint32_t err_present = (sr_val & (1U << USART_SR_FE)) ||
-		                       (sr_val & (1U << USART_SR_NF)) ||
-		                       (sr_val & (1U << USART_SR_ORE));
-
-		if (err_present) {
-			if (sr_val & (1U << USART_SR_FE)) {
-				/*
-				                    This bit is set by hardware
-				   when a de-synchronization, excessive noise or
-				   a break character is detected. It is cleared
-				   by a software sequence (an read to the
-				   USART_SR register followed by a read to the
-				   USART_DR register).
-				 */
-				USART_application_event_callback(p_USART_handle,
-				                                 USART_ERR_FE);
-			}
-
-			if (sr_val & (1U << USART_SR_NF)) {
-				/*
-				                    This bit is set by hardware
-				   when noise is detected on a received frame.
-				   It is cleared by a software sequence (an read
-				   to the USART_SR register followed by a read
-				   to the USART_DR register).
-				 */
-				USART_application_event_callback(p_USART_handle,
-				                                 USART_ERR_NE);
-			}
-
-			if (sr_val & (1U << USART_SR_ORE)) {
-				USART_application_event_callback(p_USART_handle,
-				                                 USART_ERR_ORE);
-			}
-
-			// WARNING: This clears DR as well, which means any data
-			// that was in DR at the time of the error is lost. This
-			// isn't an issue as any data in DR is likely to be
-			// corrupted in case this part of the code is called
-			// USART_clear_error_flags(p_USART_handle->p_USARTx);
-		}
-	}
-}
-
-// NOTE: @UTILS
-
-/********************************************************************************
- * @fn				- USART_set_baud_rate
- *
- * @brief			- Sets baud rate on USART
- *
- * @param[*p_USART_x]		- Base address of the USART peripheral
- * @param[baud_rate]		- Baud rate to set
- *
- * @return			- Success / Failure status of the
- * function
- *
- * @Note			- None
- *******************************************************************************/
-
-static inline USART_status_t USART_set_baud_rate(USART_TypeDef* p_USART_x,
-                                                 uint32_t baud_rate)
-{
-	VALIDATE_USART_PORT(p_USART_x);
-
-	VALIDATE_USART_BAUD_RATE(baud_rate);
-
-	uint32_t pclk_x;
-
-	uint32_t usart_div;
-
-	uint32_t m_part, f_part;
-
-	uint32_t temp_reg = 0;
-
-	if (p_USART_x == USART1 || p_USART_x == USART6) {
-		pclk_x = RCC_get_pclk_2_val();
-	}
-	else {
-		pclk_x = RCC_get_pclk_1_val();
+		usart_notify(h, USART_EVENT_IDLE);
 	}
 
-	// Check for OVER8 configuration bit
-	if (IS_BIT_SET(p_USART_x->CR1, USART_CR1_OVER8)) {
-		usart_div = ((25 * pclk_x) / (2 * baud_rate));
+	if (IS_BIT_SET(cr3, USART_CR3_CTSE_POS) &&
+	    IS_BIT_SET(cr3, USART_CR3_CTSIE_POS) &&
+	    (sr & USART_SR_CTS_MSK) != 0U) {
+		usart_clear_sr_rc_w0(h->port, USART_SR_CTS_MSK);
+		usart_notify(h, USART_EVENT_CTS);
 	}
-	else {
-		/* OVER8 = 0. Over sampling by 16 */
-		usart_div = ((25 * pclk_x) / (4 * baud_rate));
-	}
-
-	// Calculate the Mantissa part
-	m_part = usart_div / 100;
-
-	// Place the Mantissa part in appropriate bit position
-	temp_reg |= m_part << 4;
-
-	// Extract the fraction part
-	f_part = (usart_div - (m_part * 100));
-
-	// Calculate the final fractional
-	if (IS_BIT_SET(p_USART_x->CR1, USART_CR1_OVER8)) {
-		f_part = (((f_part * 8) + 50) / 100) & ((uint8_t)0x07);
-	}
-	else {
-		f_part = (((f_part * 16) + 50) / 100) & ((uint8_t)0x0F);
-	}
-
-	// Place the fractional part in appropriate bit position
-	temp_reg |= f_part;
-
-	// Copy the value of tempreg in to BRR register
-	p_USART_x->BRR = temp_reg;
-
-	return USART_OK;
-}
-
-// NOTE: @APPLICATION_CALLBACK
-
-/********************************************************************************
- * @fn				- USART_application_event_callback
- *
- * @brief			- Application event callback function
- *
- * @param[*p_USART_handle]	- Handle structure of a USART peripheral
- * @param[app_ev]		- Application event
- *
- * @return			- None
- *
- * @Note			- None
- *******************************************************************************/
-
-__attribute__((weak)) void
-USART_application_event_callback(USART_Handle_t* p_USART_handle,
-                                 USART_AppEvent_t app_ev)
-{
-	/* This is a week implementation. The application may override
-	 * this function. */
 }
